@@ -986,6 +986,7 @@ pub struct WindowWrapper {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum StartMode {
     /// default is use the activated display, in layershell, the param is `None`
+    /// (equivalent to [OutputOption::CompositorDefault] for dynamic windows)
     #[default]
     Active,
     /// be started as background program, be used with some programs like xdg-desktop-portal
@@ -2463,8 +2464,57 @@ impl<T> Dispatch<WlCallback, (id::Id, PresentAvailableState)> for WindowState<T>
     }
 }
 
+impl<T> Dispatch<WlSurface, ()> for WindowState<T> {
+    fn event(
+        state: &mut Self,
+        proxy: &WlSurface,
+        event: <WlSurface as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qhandle: &QueueHandle<Self>,
+    ) {
+        let Some(unit_index) = state
+            .units
+            .iter()
+            .position(|unit| unit.wl_surface == *proxy)
+        else {
+            return;
+        };
+
+        match event {
+            wayland_client::protocol::wl_surface::Event::Enter { output } => {
+                state.units[unit_index].wl_output = Some(output.clone());
+                state.units[unit_index].zxdgoutput = state
+                    .xdg_info_cache
+                    .iter()
+                    .find(|(cached_output, _)| *cached_output == output)
+                    .map(|(_, info)| info.clone());
+                state.last_wloutput = Some(output.clone());
+
+                if state.current_surface.as_ref() == Some(proxy) {
+                    state.last_unit_index = state
+                        .outputs
+                        .iter()
+                        .position(|(_, existing_output)| *existing_output == output)
+                        .unwrap_or(state.last_unit_index);
+                }
+            }
+            wayland_client::protocol::wl_surface::Event::Leave { output } => {
+                let should_clear = state.units[unit_index]
+                    .wl_output
+                    .as_ref()
+                    .is_some_and(|current| *current == output);
+                if should_clear {
+                    state.units[unit_index].wl_output = None;
+                    state.units[unit_index].zxdgoutput = None;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 delegate_noop!(@<T> WindowState<T>: ignore WlCompositor); // WlCompositor is need to create a surface
-delegate_noop!(@<T> WindowState<T>: ignore WlSurface); // surface is the base needed to show buffer
 delegate_noop!(@<T> WindowState<T>: ignore WlOutput); // output is need to place layer_shell, although here
 // it is not used
 delegate_noop!(@<T> WindowState<T>: ignore WlShm); // shm is used to create buffer pool
@@ -3003,6 +3053,7 @@ impl<T: 'static> WindowState<T> {
                                     .iter()
                                     .find(|(_, info)| info.name == *name)
                                     .map(|(output, _)| output.clone()),
+                                OutputOption::CompositorDefault => None,
                                 _ => {
                                     let pos = window_state.surface_pos();
 
